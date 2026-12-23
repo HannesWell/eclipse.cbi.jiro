@@ -1,7 +1,8 @@
 name: 'Generate instance files'
 
 # Regenerates the committed files of the changed instances (target/config.json,
-# target/jenkins/*, target/k8s/*) when an instance, a template or a build script changes.
+# target/jenkins/*, target/k8s/*) when an instance, a template or a build script changes
+# and reports the resulting diff as a (updated) PR comment. Nothing is pushed.
 on:
   pull_request:
     paths:
@@ -15,7 +16,8 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
+  pull-requests: write
 
 jobs:
   generate:
@@ -24,7 +26,6 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
-        ref: ${{ github.head_ref || github.ref }}
         fetch-depth: 0
 
     - name: Determine instances
@@ -78,22 +79,46 @@ jobs:
           echo "::endgroup::"
         done
 
-    - name: Commit generated files
+    - name: Comment generated changes
       if: steps.instances.outputs.list != ''
       env:
-        CAN_PUSH: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        INSTANCES: ${{ steps.instances.outputs.list }}
       run: |
+        marker='<!-- generate-instance-files -->'
         git add -A instances
-        if git diff --cached --quiet; then
-          echo "Generated files are up to date."
+        git --no-pager diff --cached --stat
+        git --no-pager diff --cached > "${RUNNER_TEMP}/changes.diff"
+
+        {
+          echo "${marker}"
+          if [[ -s "${RUNNER_TEMP}/changes.diff" ]]; then
+            echo "Regenerating the files of \`${INSTANCES}\` changes the committed files as follows. Please commit them."
+            echo
+            lines="$(wc -l < "${RUNNER_TEMP}/changes.diff")"
+            if (( lines > 30 )); then echo "<details><summary>Generated changes (${lines} lines)</summary>"; echo; fi
+            echo '```diff'
+            # GitHub comments are limited to 65536 characters
+            head -c 60000 "${RUNNER_TEMP}/changes.diff"
+            if (( $(wc -c < "${RUNNER_TEMP}/changes.diff") > 60000 )); then echo; echo '... (truncated)'; fi
+            echo
+            echo '```'
+            if (( lines > 30 )); then echo; echo '</details>'; fi
+          else
+            echo "Generated files of \`${INSTANCES}\` are up to date."
+          fi
+        } > "${RUNNER_TEMP}/comment.md"
+
+        if [[ -z "${PR_NUMBER}" ]]; then
+          cat "${RUNNER_TEMP}/comment.md" >> "${GITHUB_STEP_SUMMARY}"
           exit 0
         fi
-        git --no-pager diff --cached --stat
-        if [[ "${CAN_PUSH}" != "true" ]]; then
-          echo "::error::Generated files are outdated. Run the generation locally and commit the result."
-          exit 1
+
+        existing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+          --jq "[.[] | select(.body | startswith(\"${marker}\"))][0].id // empty" | head -n 1)"
+        if [[ -n "${existing}" ]]; then
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" -F "body=@${RUNNER_TEMP}/comment.md" > /dev/null
+        elif [[ -s "${RUNNER_TEMP}/changes.diff" ]]; then
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" -F "body=@${RUNNER_TEMP}/comment.md" > /dev/null
         fi
-        git config user.name "github-actions[bot]"
-        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        git commit -m "Regenerate instance files"
-        git push
