@@ -1,0 +1,99 @@
+name: 'Generate instance files'
+
+# Regenerates the committed files of the changed instances (target/config.json,
+# target/jenkins/*, target/k8s/*) when an instance, a template or a build script changes.
+on:
+  pull_request:
+    paths:
+      - 'instances/**'
+      - 'templates/**'
+      - 'build/**'
+  workflow_dispatch:
+    inputs:
+      instances:
+        description: 'Space separated instance names (e.g. eclipse.platform.releng), or "all"'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  generate:
+    name: Generate
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.head_ref || github.ref }}
+        fetch-depth: 0
+
+    - name: Determine instances
+      id: instances
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        INPUT_INSTANCES: ${{ inputs.instances }}
+      run: |
+        if [[ -n "${INPUT_INSTANCES}" ]]; then
+          if [[ "${INPUT_INSTANCES}" == "all" ]]; then
+            list="$(ls instances)"
+          else
+            list="${INPUT_INSTANCES}"
+          fi
+        else
+          changed="$(git diff --name-only "${BASE_SHA}...HEAD")"
+          if grep -qE '^(templates|build)/' <<< "${changed}"; then
+            list="$(ls instances)"
+          else
+            list="$(sed -nE 's#^instances/([^/]+)/.*#\1#p' <<< "${changed}" | sort -u)"
+          fi
+        fi
+        # skip instances that were deleted
+        existing=""
+        for i in ${list}; do
+          if [[ -d "instances/${i}" ]]; then existing+="${i} "; fi
+        done
+        echo "Instances: ${existing}"
+        echo "list=${existing}" >> "${GITHUB_OUTPUT}"
+
+    - name: Install tools
+      if: steps.instances.outputs.list != ''
+      run: |
+        sudo npm install -g hbs-cli
+        # hbs-cli's glob-promise is incompatible with current glob releases
+        (cd "$(npm root -g)/hbs-cli/node_modules/glob-promise" && sudo npm install --no-save glob@7)
+        GOBIN=/usr/local/bin sudo --preserve-env=GOBIN "$(command -v go)" install github.com/google/go-jsonnet/cmd/jsonnet@v0.20.0
+        GOBIN=/usr/local/bin sudo --preserve-env=GOBIN "$(command -v go)" install github.com/mikefarah/yq/v4@latest
+        # referenced by the templates as ../../jiro-masters and ../../jiro-agents
+        git clone --depth 1 https://github.com/eclipse-cbi/jiro-masters "${GITHUB_WORKSPACE}/../jiro-masters"
+        git clone --depth 1 https://github.com/eclipse-cbi/jiro-agents "${GITHUB_WORKSPACE}/../jiro-agents"
+
+    - name: Generate Kubernetes, Jenkins and target files
+      if: steps.instances.outputs.list != ''
+      env:
+        INSTANCES: ${{ steps.instances.outputs.list }}
+      run: |
+        for i in ${INSTANCES}; do
+          echo "::group::${i}"
+          ./build/gen-instance-files.sh "instances/${i}"
+          echo "::endgroup::"
+        done
+
+    - name: Commit generated files
+      if: steps.instances.outputs.list != ''
+      env:
+        CAN_PUSH: ${{ github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository }}
+      run: |
+        git add -A instances
+        if git diff --cached --quiet; then
+          echo "Generated files are up to date."
+          exit 0
+        fi
+        git --no-pager diff --cached --stat
+        if [[ "${CAN_PUSH}" != "true" ]]; then
+          echo "::error::Generated files are outdated. Run the generation locally and commit the result."
+          exit 1
+        fi
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git commit -m "Regenerate instance files"
+        git push
